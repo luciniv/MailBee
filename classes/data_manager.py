@@ -97,9 +97,9 @@ class DataManager:
         fetch_results: bool = True,
         execute_many: bool = False,
         content=None,
+        timeout=6,
     ):
         result = None
-        timeout = 6
 
         try:
             # Check if connection pool exists (again)
