@@ -58,9 +58,15 @@ def safe_partial_emoji(e):
         return None
 
 
+# Behold, Python's nightmare scoping
 def clean_username_id(text: str):
-    username = text.split(" ")[0].strip()
-    user_id = text.split(" ")[2].strip()
+    split = text.split("|")
+    if len(split) >= 3:
+        username = split[1].strip()
+        user_id = split[2].strip() + " (Anonymous Profile)"
+    else:
+        username = split[0].strip()
+        user_id = split[1].strip()
     return username, user_id
 
 
@@ -104,8 +110,8 @@ async def export_ticket_messages(channel: discord.TextChannel):
                     for field in form_embed.fields:
                         content += f"{field.name}: {field.value}\n"
 
-                elif "[STAFF]" in embed.title:
-                    type = "STAFF"
+                elif "[MOD]" in embed.title:
+                    type = "MOD"
                     if embed.description:
                         username, id = clean_username_id(embed.author.name)
                         content = embed.description
@@ -134,7 +140,7 @@ async def export_ticket_messages(channel: discord.TextChannel):
                 continue
 
             timestamp = message.created_at.strftime("%d-%m-%Y %H:%M:%S")
-            header = f"{timestamp} | {username} ({id}) [{type}]:"
+            header = f"{timestamp} | {username} - {id} [{type}]:"
             transcript.append(f"{header} {content}")
 
         return "\n".join(transcript)

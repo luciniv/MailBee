@@ -215,7 +215,7 @@ def compare_duration(local: Optional[float], server: Optional[float]) -> str:
         return ""
     difference = (local - server) / server
     if abs(difference) < 0.02:
-        return "*about the same as the server*"
+        return "*About the same as the server*"
     if difference < 0:
         return f"*{abs(difference) * 100:.0f}% faster than the server*"
     return f"*{difference * 100:.0f}% slower than the server*"
@@ -250,13 +250,14 @@ def sparkline(counts: Sequence[int]) -> str:
     line = ""
     for value in counts:
         if value <= 0:
-            line += "‥ "
+            line += " "
         else:
             step = int((value / peak) * (len(BLOCKS) - 1))
             line += BLOCKS[step]
 
-    scale = "0    4    8    12   16   20  23"
+    scale = "0   4   8   12  16  20 23"
     return f"```\n{line}\n{scale}\n```"
+
 
 @dataclass
 class Bucket:

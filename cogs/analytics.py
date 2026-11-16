@@ -479,7 +479,7 @@ class Analytics(commands.Cog):
                 return
 
             receipt_embed = discord.Embed(
-                title=f"Message Sent [STAFF]",
+                title=f"Message Sent [MOD]",
                 description=content,
                 color=discord.Color.blue(),
             )
@@ -492,11 +492,15 @@ class Analytics(commands.Cog):
 
             ap = None
             name = f"{author.name} | {author.id}"
+            icon = (author.avatar and author.avatar.url) or author.display_avatar.url
             if anon:
                 if config["aps"] == "true":
                     ap = await self.bot.data_manager.get_or_load_ap(guild.id, author.id)
                     if ap:
-                        name += " (Anonymous Profile)"
+                        if ap["adj"] == "None":
+                            ap["adj"] = ""
+                        name = f"{ap['adj']} {ap['noun']} | {name}"
+                        icon = ap["url"]
                     else:
                         name += " (Anonymous)"
                 else:
@@ -504,8 +508,7 @@ class Analytics(commands.Cog):
 
             receipt_embed.set_author(
                 name=name,
-                icon_url=(author.avatar and author.avatar.url)
-                or author.display_avatar.url,
+                icon_url=icon,
             )
 
             if member:
