@@ -490,12 +490,13 @@ class DataManager:
         await self.execute_query(query, False)
 
     async def set_ticket_accepting(self, guild_id, accepting):
-        query = f"""
+        # Bound parameters: closed messages are free text and may contain quotes
+        query = """
             UPDATE config
-            SET accepting = '{accepting}'
-            WHERE guildID = {guild_id};
+            SET accepting = %s
+            WHERE guildID = %s;
         """
-        await self.execute_query(query, False)
+        await self.execute_query(query, False, False, (accepting, guild_id))
 
     async def set_greeting(self, guild_id, greeting):
         query = f"""

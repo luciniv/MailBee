@@ -140,6 +140,105 @@ def previous_window(window: Window) -> Window:
     )
 
 
+"""
+-------------------------------------------------------------------------
+------------------ ACCEPTING SCHEDULE (weekly clock times) --------------
+-------------------------------------------------------------------------
+"""
+
+WEEKDAY_NAMES = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
+
+# Dropdown value -> weekday numbers (Monday = 0)
+DAY_GROUPS = {
+    "Every day": list(range(7)),
+    "Weekdays": [0, 1, 2, 3, 4],
+    "Weekends": [5, 6],
+    **{name: [i] for i, name in enumerate(WEEKDAY_NAMES)},
+}
+
+
+def parse_clock(text: str) -> time:
+    """
+    Parse a time of day typed by a person.
+
+    Accepts `9am`, `9:30 pm`, `9.30pm`, `21:00`, `2100`, `9`, `noon`, `midnight`.
+    A bare hour with no am/pm is read as 24-hour (`9` = 09:00, `17` = 17:00).
+    """
+    cleaned = (text or "").strip().lower().replace(" ", "").replace(".", ":")
+    if cleaned == "noon":
+        return time(12, 0)
+    if cleaned == "midnight":
+        return time(0, 0)
+
+    suffix = None
+    for marker in ("am", "pm", "a", "p"):
+        if cleaned.endswith(marker):
+            suffix = marker[0]
+            cleaned = cleaned[: -len(marker)]
+            break
+
+    hour = minute = None
+    if ":" in cleaned:
+        parts = cleaned.split(":")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            hour, minute = int(parts[0]), int(parts[1])
+    elif cleaned.isdigit() and len(cleaned) in (1, 2):
+        hour, minute = int(cleaned), 0
+    elif cleaned.isdigit() and len(cleaned) in (3, 4):
+        hour, minute = int(cleaned[:-2]), int(cleaned[-2:])
+
+    if hour is not None and suffix is not None:
+        if not 1 <= hour <= 12:
+            hour = None
+        elif suffix == "a":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+
+    if hour is None or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise RangeError(
+            f"Couldn't read `{text}` as a time. Try something like"
+            " `9am`, `5:30pm`, `17:30` or `noon`."
+        )
+    return time(hour, minute)
+
+
+def format_clock(value: time) -> str:
+    """09:30 -> `9:30 AM`."""
+    return value.strftime("%I:%M %p").lstrip("0")
+
+
+def occurrences_between(
+    days: Sequence[int], clock: time, zone_name: str, after: datetime, until: datetime
+) -> List[datetime]:
+    """
+    Every time this weekly event fired in (after, until], as aware UTC datetimes.
+
+    `after` and `until` must be timezone-aware. Local times are rebuilt per
+    day, so the event stays at the same wall-clock time across DST changes.
+    """
+    tz = ZoneInfo(zone_name)
+    day = after.astimezone(tz).date() - timedelta(days=1)
+    last = until.astimezone(tz).date() + timedelta(days=1)
+
+    hits = []
+    while day <= last:
+        if day.weekday() in days:
+            moment = datetime.combine(day, clock, tzinfo=tz).astimezone(timezone.utc)
+            if after < moment <= until:
+                hits.append(moment)
+        day += timedelta(days=1)
+    return hits
+
+
 def percentile(values: Sequence[float], pct: float) -> Optional[float]:
     """Nearest-rank percentile. pct is 0-100."""
     if not values:

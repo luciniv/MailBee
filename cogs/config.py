@@ -1,12 +1,16 @@
 import asyncio
 import json
+import os
 import re
+from datetime import datetime, timedelta, timezone
+from datetime import time as clock_time  # `time` is taken by utils.helpers' * import
+from typing import Optional
 
 import discord
 import emoji as emj
 from discord import SelectOption, app_commands
 from discord.app_commands import Range
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from ai_integration.prompt import build_server_context
 from classes.embeds import Embeds
@@ -14,7 +18,7 @@ from classes.error_handler import *
 from classes.paginator import *
 from classes.ticket_opener import get_overwrites
 from classes.ticket_submitter import TimeoutSafeView
-from utils import checks
+from utils import checks, timeframes
 from utils.emojis import *
 from utils.helpers import *
 from utils.logger import *
@@ -140,9 +144,49 @@ class OrderSelect(discord.ui.Select):
             self.view.stop()
 
 
+DEFAULT_CLOSED_MESSAGE = (
+    "The server you are attempting to contact is not "
+    "currently accepting new tickets. Please try again "
+    "later."
+)
+
+# Accepting schedules: {"last_check": iso UTC, "guilds": {guild_id: [event, ...]}}
+# event = {"action": "open"|"close", "day": DAY_GROUPS key, "time": "HH:MM",
+#          "tz": TIMEZONES key, "message": closed message (close only)}
+SCHEDULE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "setup",
+    "accepting_schedules.json",
+)
+SCHEDULE_CHECK_TIMES = [
+    clock_time(hour=h, minute=m, tzinfo=timezone.utc)
+    for h in range(24)
+    for m in range(0, 60, 5)
+]
+MAX_SCHEDULE_EVENTS = 25
+MAX_CATCH_UP = timedelta(days=7)
+
+
 class Config(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.schedules = self._load_schedules()
+
+    async def cog_load(self):
+        self.accepting_schedule_check.start()
+
+    async def cog_unload(self):
+        self.accepting_schedule_check.cancel()
+
+    async def apply_accepting(self, guild, accepting: bool, message: str = None):
+        """Turn ticket creation on or off and refresh the cached config."""
+        if accepting:
+            await self.bot.data_manager.set_ticket_accepting(guild.id, "true")
+        else:
+            await self.bot.data_manager.set_ticket_accepting(
+                guild.id, message or DEFAULT_CLOSED_MESSAGE
+            )
+        await self.bot.data_manager.get_or_load_config(guild.id, False)
 
     async def _key_format_types(self, guild_id):
         types = await self.bot.data_manager.get_or_load_guild_types(guild_id)
@@ -1962,11 +2006,7 @@ class Config(commands.Cog):
         self,
         ctx,
         *,
-        accepting: str = (
-            "The server you are attempting to contact is not "
-            "currently accepting new tickets. Please try again "
-            "later."
-        ),
+        accepting: str = DEFAULT_CLOSED_MESSAGE,
     ):
         try:
             guild = ctx.guild
@@ -1989,14 +2029,11 @@ class Config(commands.Cog):
                 success_embed.description = (
                     f"✅ Ticket creation disabled with message:\n{accepting}"
                 )
-                await self.bot.data_manager.set_ticket_accepting(guild.id, accepting)
-                await ctx.send(embed=success_embed)
+                await self.apply_accepting(guild, False, accepting)
             else:
                 success_embed.description = "✅ Ticket creation enabled"
-                await self.bot.data_manager.set_ticket_accepting(guild.id, "true")
-                await ctx.send(embed=success_embed)
-
-            await self.bot.data_manager.get_or_load_config(guild.id, False)
+                await self.apply_accepting(guild, True)
+            await ctx.send(embed=success_embed)
 
         except Exception as e:
             logger.exception(f"/accepting error: {e}")
@@ -2270,6 +2307,359 @@ class Config(commands.Cog):
 
         except Exception as e:
             raise BotError(f"/permissions add sent an error: {e}")
+
+    """
+    -------------------------------------------------------------------------
+    ------------------------- ACCEPTING SCHEDULE ----------------------------
+    -------------------------------------------------------------------------
+    """
+
+    def _load_schedules(self) -> dict:
+        try:
+            with open(SCHEDULE_FILE, "r") as f:
+                data = json.load(f)
+            data.setdefault("guilds", {})
+            return data
+        except FileNotFoundError:
+            return {"guilds": {}}
+        except Exception as e:
+            logger.error(f"Could not read {SCHEDULE_FILE}, starting empty: {e}")
+            return {"guilds": {}}
+
+    def _save_schedules(self):
+        temp_path = SCHEDULE_FILE + ".tmp"
+        with open(temp_path, "w") as f:
+            json.dump(self.schedules, f, indent=2)
+        os.replace(temp_path, SCHEDULE_FILE)
+
+    def _guild_events(self, guild_id) -> list:
+        return self.schedules["guilds"].setdefault(str(guild_id), [])
+
+    @staticmethod
+    def _event_clock(event) -> clock_time:
+        hour, minute = map(int, event["time"].split(":"))
+        return clock_time(hour, minute)
+
+    def _describe_event(self, event, preview: int = None) -> str:
+        """One schedule entry; close entries include their closed message,
+        cut to `preview` characters when given."""
+        day = event["day"]
+        if day == "Every day":
+            when = "every day"
+        elif day in ("Weekdays", "Weekends"):
+            when = f"on {day.lower()}"
+        else:
+            when = f"on {day}s"
+        action = "📬 **Open**" if event["action"] == "open" else "📪 **Close**"
+        clock = timeframes.format_clock(self._event_clock(event))
+        text = f"{action} {when} at **{clock}** ({event['tz']})"
+
+        if event["action"] == "close":
+            message = event.get("message") or DEFAULT_CLOSED_MESSAGE
+            if preview and len(message) > preview:
+                message = message[:preview].rstrip() + "…"
+            # Quote every line so multi-line messages stay inside the block
+            quoted = "\n".join(f"> {line}" for line in message.splitlines())
+            text += f"\n{quoted}"
+        return text
+
+    def _next_change(self, events, now):
+        """Soonest upcoming (moment, event) in the next 8 days, or None."""
+        upcoming = []
+        for event in events:
+            hits = timeframes.occurrences_between(
+                timeframes.DAY_GROUPS[event["day"]],
+                self._event_clock(event),
+                timeframes.TIMEZONES[event["tz"]],
+                now,
+                now + timedelta(days=8),
+            )
+            if hits:
+                upcoming.append((hits[0], event))
+        return min(upcoming, key=lambda pair: pair[0]) if upcoming else None
+
+    schedule_group = app_commands.Group(
+        name="accepting_schedule",
+        description="Automatically open and close ticket creation on a weekly schedule",
+    )
+
+    @schedule_group.command(
+        name="add", description="Add a time to automatically open or close tickets"
+    )
+    @checks.is_admin_app()
+    @checks.is_guild_app()
+    @app_commands.describe(
+        action="Open or close ticket creation",
+        day="Which days this happens on",
+        time="Time of day, e.g. 9am, 5:30pm, 17:30, noon",
+        time_zone="Timezone the time is in (default UTC)",
+        closed_message="Close only: text users get when they try to open a ticket while closed",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="Open tickets", value="open"),
+            app_commands.Choice(name="Close tickets", value="close"),
+        ],
+        day=[
+            app_commands.Choice(name=name, value=name) for name in timeframes.DAY_GROUPS
+        ],
+        time_zone=[
+            app_commands.Choice(name=name, value=name) for name in timeframes.TIMEZONES
+        ],
+    )
+    async def schedule_add(
+        self,
+        interaction: discord.Interaction,
+        action: app_commands.Choice[str],
+        day: app_commands.Choice[str],
+        time: str,
+        time_zone: Optional[app_commands.Choice[str]] = None,
+        closed_message: Optional[str] = None,
+    ):
+        try:
+            await interaction.response.defer()
+            guild = interaction.guild
+
+            try:
+                clock = timeframes.parse_clock(time)
+            except timeframes.RangeError as e:
+                await interaction.followup.send(
+                    embed=Embeds.error(description=f"❌ {e}")
+                )
+                return
+
+            events = self._guild_events(guild.id)
+            if len(events) >= MAX_SCHEDULE_EVENTS:
+                await interaction.followup.send(
+                    embed=Embeds.error(
+                        description=f"❌ A server can have at most {MAX_SCHEDULE_EVENTS}"
+                        " schedule entries. Remove one first."
+                    )
+                )
+                return
+
+            event = {
+                "action": action.value,
+                "day": day.value,
+                "time": clock.strftime("%H:%M"),
+                "tz": time_zone.value if time_zone else "UTC",
+            }
+
+            note = ""
+            if action.value == "close":
+                if closed_message:
+                    closed_message = await convert_mentions(
+                        self.bot, closed_message, guild
+                    )
+                    if len(closed_message) > 2000:
+                        await interaction.followup.send(
+                            embed=Embeds.error(
+                                description="❌ Closed message is too long, must be at most 2000 characters"
+                            )
+                        )
+                        return
+                event["message"] = closed_message or DEFAULT_CLOSED_MESSAGE
+            elif closed_message:
+                note = "\n- The closed message is only used when closing, so it was ignored."
+
+            if event in events:
+                await interaction.followup.send(
+                    embed=Embeds.error(
+                        description="❌ That entry is already on the schedule."
+                    )
+                )
+                return
+
+            events.append(event)
+            self._save_schedules()
+
+            await interaction.followup.send(
+                embed=Embeds.success(
+                    description=f"✅ Added: {self._describe_event(event)}{note}"
+                )
+            )
+
+        except Exception as e:
+            logger.exception(f"/accepting_schedule add error: {e}")
+            raise BotError(f"/accepting_schedule add sent an error: {e}")
+
+    @schedule_group.command(
+        name="view", description="View this server's accepting schedule"
+    )
+    @checks.is_admin_app()
+    @checks.is_guild_app()
+    async def schedule_view(self, interaction: discord.Interaction):
+        try:
+            await interaction.response.defer()
+            guild = interaction.guild
+            events = self.schedules["guilds"].get(str(guild.id), [])
+
+            if not events:
+                await interaction.followup.send(
+                    embed=Embeds.error(
+                        description="No accepting schedule set. Add one with `/accepting_schedule add`."
+                    )
+                )
+                return
+
+            # Show closed messages in full when they fit in one embed (4096
+            # chars), otherwise shorten them just enough to fit.
+            for preview in (None, 1000, 400, 150, 60):
+                lines = [
+                    f"`{i}.` {self._describe_event(event, preview)}"
+                    for i, event in enumerate(events, start=1)
+                ]
+                if len("\n".join(lines)) <= 3600:
+                    break
+
+            config = await self.bot.data_manager.get_or_load_config(guild.id)
+            state = "open" if config and config["accepting"] == "true" else "closed"
+            lines.append(f"\nTicket creation is currently **{state}**.")
+
+            upcoming = self._next_change(events, datetime.now(timezone.utc))
+            if upcoming:
+                moment, event = upcoming
+                verb = "Opens" if event["action"] == "open" else "Closes"
+                stamp = int(moment.timestamp())
+                lines.append(f"Next change: **{verb}** <t:{stamp}:F> (<t:{stamp}:R>)")
+
+            await interaction.followup.send(
+                embed=Embeds.success(
+                    title="Accepting schedule", description="\n".join(lines)
+                )
+            )
+
+        except Exception as e:
+            logger.exception(f"/accepting_schedule view error: {e}")
+            raise BotError(f"/accepting_schedule view sent an error: {e}")
+
+    @schedule_group.command(
+        name="remove", description="Remove one entry from the accepting schedule"
+    )
+    @checks.is_admin_app()
+    @checks.is_guild_app()
+    @app_commands.describe(number="Entry number, as shown in /accepting_schedule view")
+    async def schedule_remove(
+        self,
+        interaction: discord.Interaction,
+        number: Range[int, 1, MAX_SCHEDULE_EVENTS],
+    ):
+        try:
+            await interaction.response.defer()
+            events = self.schedules["guilds"].get(str(interaction.guild.id), [])
+
+            if number > len(events):
+                await interaction.followup.send(
+                    embed=Embeds.error(
+                        description=f"❌ There is no entry {number}. Check `/accepting_schedule view`."
+                    )
+                )
+                return
+
+            removed = events.pop(number - 1)
+            if not events:
+                self.schedules["guilds"].pop(str(interaction.guild.id), None)
+            self._save_schedules()
+
+            await interaction.followup.send(
+                embed=Embeds.success(
+                    description=f"✅ Removed: {self._describe_event(removed)}"
+                )
+            )
+
+        except Exception as e:
+            logger.exception(f"/accepting_schedule remove error: {e}")
+            raise BotError(f"/accepting_schedule remove sent an error: {e}")
+
+    @schedule_group.command(
+        name="clear", description="Remove this server's whole accepting schedule"
+    )
+    @checks.is_admin_app()
+    @checks.is_guild_app()
+    async def schedule_clear(self, interaction: discord.Interaction):
+        try:
+            await interaction.response.defer()
+            removed = self.schedules["guilds"].pop(str(interaction.guild.id), None)
+            self._save_schedules()
+
+            if removed:
+                description = f"✅ Cleared {len(removed)} schedule entr{'y' if len(removed) == 1 else 'ies'}."
+            else:
+                description = "There was no accepting schedule to clear."
+            await interaction.followup.send(
+                embed=Embeds.success(description=description)
+            )
+
+        except Exception as e:
+            logger.exception(f"/accepting_schedule clear error: {e}")
+            raise BotError(f"/accepting_schedule clear sent an error: {e}")
+
+    @tasks.loop(time=SCHEDULE_CHECK_TIMES)
+    async def accepting_schedule_check(self):
+        try:
+            await self.run_schedule_check()
+        except Exception as e:
+            # Swallow so one bad run doesn't stop the loop for good.
+            logger.exception(f"Accepting schedule check failed: {e}")
+
+    @accepting_schedule_check.before_loop
+    async def before_accepting_schedule_check(self):
+        await self.bot.wait_until_ready()
+        # Catch up on anything missed while the bot was offline.
+        try:
+            await self.run_schedule_check()
+        except Exception as e:
+            logger.exception(f"Startup accepting schedule check failed: {e}")
+
+    async def run_schedule_check(self):
+        """
+        Apply each server's most recent schedule entry that fired since the
+        last check. Only entries that fired act, so a manual !accepting toggle
+        holds until the next scheduled time.
+        """
+        # A few seconds of slack in case the loop wakes fractionally early.
+        now = datetime.now(timezone.utc) + timedelta(seconds=5)
+        last_text = self.schedules.get("last_check")
+        last = datetime.fromisoformat(last_text) if last_text else now
+        after = max(last, now - MAX_CATCH_UP)
+
+        for guild_id, events in list(self.schedules["guilds"].items()):
+            try:
+                fired = []
+                for event in events:
+                    for moment in timeframes.occurrences_between(
+                        timeframes.DAY_GROUPS[event["day"]],
+                        self._event_clock(event),
+                        timeframes.TIMEZONES[event["tz"]],
+                        after,
+                        now,
+                    ):
+                        fired.append((moment, event))
+                if not fired:
+                    continue
+
+                _, event = max(fired, key=lambda pair: pair[0])
+                guild = self.bot.get_guild(int(guild_id))
+                if guild is None:
+                    continue
+
+                config = await self.bot.data_manager.get_or_load_config(guild.id)
+                if not config:
+                    continue
+
+                is_open = config["accepting"] == "true"
+                if event["action"] == "open" and not is_open:
+                    await self.apply_accepting(guild, True)
+                    logger.info(f"Accepting schedule: opened tickets in {guild.id}")
+                elif event["action"] == "close" and is_open:
+                    await self.apply_accepting(guild, False, event.get("message"))
+                    logger.info(f"Accepting schedule: closed tickets in {guild.id}")
+
+            except Exception as e:
+                logger.exception(f"Accepting schedule failed for guild {guild_id}: {e}")
+
+        self.schedules["last_check"] = now.isoformat()
+        self._save_schedules()
 
 
 async def setup(bot):

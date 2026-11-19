@@ -4,6 +4,10 @@ venv/
 # Environment variables file
 .env
 
+# Per-server accepting schedules (written by the bot)
+setup/accepting_schedules.json
+setup/accepting_schedules.json.tmp
+
 # Google service account key (Sheets export)
 google-service-account*.json
 
