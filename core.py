@@ -68,6 +68,7 @@ class MailBee(commands.Bot):
         self.ticket_queue = TicketQueue(self)
 
         self.heartbeat = tasks.loop(minutes=10)(self._heartbeat)
+        self.cache_sweep = tasks.loop(minutes=15)(self._cache_sweep)
 
     # Monkey-patch discord.py http calls to use the Queue class
     def _patch_api_routes(self, queue) -> None:
@@ -183,6 +184,9 @@ class MailBee(commands.Bot):
         self.add_view(DMCategoryButtonView(self))
         self.add_view(TicketRatingView(self))
 
+        if not self.cache_sweep.is_running():
+            self.cache_sweep.start()
+
         logger.log("SYSTEM", "------- STARTUP COMPLETE -----------------")
         activity_type = discord.ActivityType.playing
         activity_str = "DM me for support!"
@@ -201,10 +205,21 @@ class MailBee(commands.Bot):
             if not self.data_manager.db_pool:
                 await self.data_manager.connect_to_db()
 
+    async def _cache_sweep(self):
+        # Drop expired entries so memory stays flat between restarts.
+        try:
+            removed = self.cache.sweep()
+            removed += self.channel_status.prune_update_times()
+            logger.info(f"Cache sweep removed {removed} entries: {self.cache.sizes()}")
+        except Exception as e:
+            logger.exception(f"Cache sweep failed: {e}")
+
     # Shuts down database, redis, and workers before bot shutdown
     async def close(self):
         logger.log("SYSTEM", "------- SHUTTING DOWN --------------------")
         if self.heartbeat.is_running():
             self.heartbeat.cancel()
+        if self.cache_sweep.is_running():
+            self.cache_sweep.cancel()
         await self.data_manager.data_shutdown()
         await super().close()
