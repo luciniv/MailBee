@@ -44,6 +44,21 @@ class ChannelStatus:
         except Exception as e:
             logger.exception(f"Error shutting down workers: {e}")
 
+    def prune_update_times(self, max_age: int = 86400) -> int:
+        """
+        Forget channels last renamed more than `max_age` seconds ago and with
+        no rename waiting, so the dict does not keep every ticket channel ever.
+        """
+        cutoff = int(time.time()) - max_age
+        stale = [
+            channel_id
+            for channel_id, last in self.last_update_times.items()
+            if last < cutoff and channel_id not in self.pending_updates
+        ]
+        for channel_id in stale:
+            del self.last_update_times[channel_id]
+        return len(stale)
+
     async def _collect_channel_updates(self):
         try:
             now = int(time.time())
